@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<title>評價系統後端技術文件（Credit System Backend Docs） - Full Version</title>
+
+<!-- Mermaid -->
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({ startOnLoad: true });
+</script>
+<!-- Swagger UI CSS -->
+  <link rel="stylesheet"
+        href="https://cdn.jsdelivr.net/npm/swagger-ui-dist/swagger-ui.css" />
+
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+    }
+    #swagger-ui {
+      margin: 0;
+    }
+  </style>
+
+<style>
+body {
+  font-family: "Segoe UI", Helvetica, Arial;
+  background: #f8f9fa;
+  padding: 40px;
+  line-height: 1.6;
+}
+h1, h2, h3 {
+  color: #333;
+}
+pre, code {
+  background: #eee;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+.section {
+  background: white;
+  padding: 25px;
+  margin-bottom: 35px;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+}
+.table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.table th, .table td {
+  border: 1px solid #ddd;
+  padding: 8px;
+}
+.table th {
+  background: #f0f0f0;
+}
+.mermaid {
+  background: #fff;
+  padding: 20px;
+  border-radius: 8px;
+}
+</style>
+</head>
+
+<body>
+
+<h1>📘 評價系統文件（Credit System Backend Docs）</h1>
+<p>版本：1.0</p>
+
+<!-- ========================= -->
+<div class="section">
+<h2>1. 系統簡介</h2>
+<p>Credit System 是露天平台內負責處理「商品評價 / 買賣雙方互評 / 評論讚 / 評論回覆 / 評價模板 / 舊資料查詢」的完整後端系統。</p>
+
+<p>此文件詳細說明：</p>
+<ul>
+<li>CreditController 全部 API 行為</li>
+<li>DB Schema 與資料流程</li>
+<li>照片上傳 / 驗證流程（GCS）</li>
+<li>修改規則（僅能修改一次）</li>
+<li>舊架構 fallback 行為與分頁邏輯</li>
+<li>例外處理（Rollback、Error Log）</li>
+</ul>
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>2. 系統架構流程（Mermaid）</h2>
+
+<div class="mermaid">
+flowchart TD
+    User --> API[/Credit API Gateway/]
+    API --> C[CreditController]
+
+    C -->|GET| L1[getList]
+    C -->|GET| L2[getSellerList]
+    C -->|GET| L3[getDetail]
+    C -->|GET| L4[getStatus]
+    C -->|GET| L5[getTemplate]
+
+    C -->|POST| C1[create]
+    C -->|POST| C2[sellerFeedback]
+    C -->|POST| C3[edit]
+    C -->|POST| C4[reply]
+    C -->|POST| C5[delete]
+    C -->|POST| C6[like]
+    C -->|POST| C7[unlike]
+    C -->|POST| C8[createTemplate]
+
+    C --> DB[(CreditPoint / CreditContent / Template Tables)]
+</div>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>3. API 一覽表</h2>
+
+<table class="table">
+<tr><th>Method</th><th>Path</th><th>說明</th></tr>
+<tr><td>GET</td><td>/list</td><td>取得商品評價列表</td></tr>
+<tr><td>GET</td><td>/seller_list</td><td>取得賣家評價列表</td></tr>
+<tr><td>GET</td><td>/detail</td><td>取得評價詳情（含主/次評論）</td></tr>
+<tr><td>POST</td><td>/create</td><td>新增評價（買家 → 賣家）</td></tr>
+<tr><td>POST</td><td>/seller_feedback</td><td>賣家回評買家</td></tr>
+<tr><td>POST</td><td>/edit</td><td>修改評價（限一次）</td></tr>
+<tr><td>POST</td><td>/reply/{order_no}</td><td>留言回覆</td></tr>
+<tr><td>POST</td><td>/delete/{order_no}</td><td>刪除評論</td></tr>
+<tr><td>POST</td><td>/like/{credit_id}</td><td>對評論按讚</td></tr>
+<tr><td>POST</td><td>/unlike/{credit_id}</td><td>取消按讚</td></tr>
+<tr><td>GET</td><td>/status</td><td>查詢多筆訂單評價狀態</td></tr>
+<tr><td>GET</td><td>/template</td><td>取得三層分類模板</td></tr>
+<tr><td>POST</td><td>/template</td><td>匯入 Google Sheet 模板</td></tr>
+</table>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>4. 評價流程（create）完整詳細說明</h2>
+
+<div class="mermaid">
+sequenceDiagram
+autonumber
+User ->> Controller: POST /create
+Controller ->> Controller: 驗證參數
+Controller ->> SoldRecordFactory: 取得訂單資料
+SoldRecordFactory -->> Controller: 返回訂單信息
+
+alt 有圖片
+  Controller ->> ImageCompressor: 壓縮圖片
+  ImageCompressor -->> Controller: blob
+  Controller ->> GCS: 上傳圖片
+  GCS -->> Controller: 成功 / 失敗
+else 無圖片
+end
+
+Controller ->> DB: Transaction Begin
+Controller ->> CreditPointFactory: 建立 credit_point
+CreditPointFactory -->> Controller: 回傳 point_id
+
+
+
+Controller ->> CreditContentFactory: 使用 point_id 建立 content（主評論）
+Controller ->> DB: Commit
+Controller ->> User: {"status":"success"}
+</div>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>5. 修改評價（edit）規則與流程</h2>
+
+<h3>5.1 修改次數限制（重要）</h3>
+<p>買家與賣家各自僅能修改一次 →（星等 / 意見 / 圖片）</p>
+
+<pre><code>
+0: 未修改
+1: 買家已修改
+2: 賣家已修改
+3: 雙方均已修改 → 不可再修改
+</code></pre>
+
+<h3>5.2 流程圖</h3>
+
+<div class="mermaid">
+flowchart TD
+    A["收到 edit 請求"] --> B["檢查是否存在 credit_point"]
+    B --> C["檢查是否超過二年時效"]
+    C --> D["判斷身份（買家/賣家）"]
+    D --> E["檢查 is_edit 狀態"]
+    E --> F{"是否允許修改？"}
+
+    F -- 否 --> Z["錯誤：僅能修改一次"]
+
+    F -- 是 --> G["更新星等與內容"]
+    G --> H["處理圖片（新增/刪除）"]
+    H --> I["更新 credit_content"]
+    I --> J["回傳成功"]
+</div>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>6. 圖片上傳流程（GCS）</h2>
+
+<div class="mermaid">
+sequenceDiagram
+autonumber
+User ->> Controller: 上傳 multipart/form-data
+Controller ->> Controller: 副檔名檢查
+Controller ->> Controller: getimagesize() 驗證
+Controller ->> Controller: MIME 驗證
+Controller ->> ImageCompressor: compress_blob
+ImageCompressor -->> Controller: 回傳壓縮 blob
+Controller ->> GCS: 上傳檔案
+GCS -->> Controller: 回傳 URL / 成功與否
+Controller ->> DB: 寫入 media JSON
+</div>
+
+<p>支援副檔名：jpg / jpeg / png / gif / webp</p>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>7. 舊資料 Fallback 行為</h2>
+
+<p>舊架構評價無圖片，因此：</p>
+<ul>
+<li>GET /list 舊資料不回傳 media</li>
+<li>GET /seller_list 舊資料會依 star_point 轉換（-1→1，0→3，1→5）</li>
+<li>新資料與舊資料會合併成一套分頁結果</li>
+</ul>
+
+<div class="mermaid">
+flowchart LR
+    A[查詢新評價] --> B{夠頁數?}
+    B --是--> C[返回新架構結果]
+    B --否--> D[改查舊架構資料]
+</div>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>8. 資料表 Schema</h2>
+
+<h3>credit_point 評價點數表 (new 暫時只有買家)</h3>
+<pre><code>
+ `id` bigint(20) NOT NULL AUTO_INCREMENT (PK) (IDX)
+ `order_no` bigint(14) NOT NULL COMMENT '訂單編號' (IDX)
+ `g_no` bigint(14) NOT NULL COMMENT '商品編號' (IDX)
+ `g_name` varchar(255) NOT NULL COMMENT '商品名稱'
+ `g_spce` varchar(255) DEFAULT NULL COMMENT '商品規格'
+ `seller` int(8) NOT NULL COMMENT '賣家ID' (IDX)
+ `buyer` int(8) NOT NULL COMMENT '買家ID'
+ `s_point` tinyint(1) NOT NULL COMMENT '給賣家分數' (IDX)
+ `b_point` tinyint(1) DEFAULT NULL COMMENT '給買家分數' (IDX)
+ `status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '0:正常顯示 1:屏蔽身份'
+ `operator` varchar(20) DEFAULT NULL COMMENT '操作人'
+ `is_edit` tinyint(1) NOT NULL DEFAULT '0' COMMENT '是否修改 0:為修改 1:買家已修改 2:賣家已修改 3:雙方已修改'
+ `is_cancelled` tinyint(1) DEFAULT '0'
+ `insert_time` DATETIME  NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '建立時間' (PK) (IDX)
+ `update_time` DATETIME  NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE '更新時間' (IDX)
+PRIMARY KEY (`id`,`insert_time`),
+ KEY `order_no` (`order_no`),
+ KEY `insert_time` (`insert_time`),
+ KEY `update_time` (`update_time`),
+ KEY `seller_s_point` (`seller`,`s_point`),
+ KEY `seller_b_point` (`seller`,`b_point`),
+ KEY `gno_s_point` (`g_no`,`s_point`),
+ KEY `gno_b_point` (`g_no`,`b_point`)
+PARTITION BY RANGE (TO_DAYS(`insert_time`))
+  PARTITION p2025h1 VALUES LESS THAN (TO_DAYS('2025-07-01')),
+  PARTITION p2025h2 VALUES LESS THAN (TO_DAYS('2026-01-01')) ....
+
+</code></pre>
+
+<h3>credit_content 評價內文表 (new 暫時只有買家)</h3>
+<pre><code>
+ `id` bigint(20) NOT NULL AUTO_INCREMENT (PK) (IDX)
+ `point_id` bigint(20) NOT NULL COMMENT '評價ID' (IDX)
+ `order_no` bigint(14) NOT NULL COMMENT '訂單編號' (IDX)
+ `g_no` bigint(14) NOT NULL COMMENT '商品編號'
+ `poster` int(8) NOT NULL COMMENT '發言者'
+ `is_main` tinyint(1) NOT NULL DEFAULT '0' COMMENT '是否為主要評論' (IDX)
+ `content` text COMMENT '評價內容'
+ `media` varchar(255) DEFAULT NULL COMMENT '多媒體內容'
+ `ip` varchar(30) NOT NULL
+ `get_like` int(11) NOT NULL DEFAULT '0' COMMENT '給讚數'
+ `is_cancelled` tinyint(1) DEFAULT '0'
+ `insert_time` DATETIME  NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '建立時間' (PK) (IDX)
+ `update_time` DATETIME  NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE '更新時間' (IDX)
+PRIMARY KEY (`id`,`insert_time`),
+ KEY `fk_point_id` (`point_id`),
+ KEY `is_main` (`is_main`),
+ KEY `order_no` (`order_no`,`is_main`) USING BTREE,
+ KEY `id` (`id`)
+PARTITION BY RANGE (TO_DAYS(`insert_time`))
+  PARTITION p2025h1 VALUES LESS THAN (TO_DAYS('2025-07-01')),
+  PARTITION p2025h2 VALUES LESS THAN (TO_DAYS('2026-01-01')) ....
+
+</code></pre>
+
+<h3>credit_point_1-63 賣家&舊買家評價點數表</h3>
+<pre><code>
+ `serial` bigint(20) NOT NULL AUTO_INCREMENT COMMENT '流水號' (PK)
+ `order_no` bigint(14) NOT NULL COMMENT '下標單號 ctrl_no' (IDX)
+ `ctrl_rowid` int(8) NOT NULL COMMENT '給評者 ctrl_rowid' (IDX)
+ `point_mode` enum('s','g','bs','bg') NOT NULL COMMENT 's:給分(發評者)，g:得分(收評者) bs:.... bg:....' (IDX)
+ `g_no` bigint(14) NOT NULL COMMENT '商品編號'
+ `g_name` varchar(255) NOT NULL COMMENT '商品名稱'
+ `bid_datetime` datetime NOT NULL COMMENT '下標日期'
+ `bid_money` int(11) NOT NULL COMMENT '下標金額'
+ `buyer_no` int(8) NOT NULL COMMENT '買家 ctrl_rowid' (IDX)
+ `seller_no` int(8) NOT NULL COMMENT '賣家 ctrl_rowid' (IDX)
+ `point` int(1) NOT NULL COMMENT '分數(-1:負評, 0:普評, 1:良評 (2:不計分,無分數))' (IDX)
+ `point_date` datetime NOT NULL COMMENT '給評時間'
+ `last_update` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最後更新日期' (IDX)
+ `status` varchar(1) NOT NULL COMMENT '評價狀態(N:取消評價)' (IDX)
+ `ip` varchar(30) NOT NULL COMMENT '給評IP'
+ PRIMARY KEY (`serial`),
+ KEY `ctrl_rowid` (`ctrl_rowid`,`point_mode`,`buyer_no`,`status`),
+ KEY `ctrl_rowid_2` (`ctrl_rowid`,`point_mode`,`seller_no`,`status`),
+ KEY `ctrl_rowid_3` (`ctrl_rowid`,`point_mode`,`point`,`point_date`),
+ KEY `order_no_2` (`order_no`,`point_mode`,`point`),
+ KEY `ctrl_rowid_4` (`ctrl_rowid`,`point`,`status`),
+ KEY `order_no_3` (`order_no`,`ctrl_rowid`,`point_mode`),
+ KEY `last_update` (`last_update`)
+</code></pre>
+
+<h3>credit_content_1-63 賣家&舊買家評價內文表</h3>
+<pre><code>
+ `serial` bigint(20) NOT NULL AUTO_INCREMENT COMMENT '流水號' (PK)
+ `order_no` bigint(14) NOT NULL COMMENT '下標單號 ctrl_no' (IDX)
+ `ctrl_rowid` int(8) NOT NULL COMMENT '收評者 ctrl_rowid' (IDX)
+ `poster` int(8) NOT NULL COMMENT '給評者 ctrl_rowid' (IDX)
+ `webadmin` varchar(20) NOT NULL
+ `content` text NOT NULL COMMENT '評價內容'
+ `date_time` datetime NOT NULL COMMENT '給評時間'
+ `status` enum('','N') NOT NULL COMMENT '內容狀態(N:隱藏內容)' (IDX)
+PRIMARY KEY (`serial`),
+ KEY `order_no_2` (`order_no`,`ctrl_rowid`,`status`),
+ KEY `ctrl_rowid` (`ctrl_rowid`,`poster`)
+</code></pre>
+
+<h3>give_like_detail 點讚表</h3>
+<pre><code>
+ `id` bigint(20) NOT NULL AUTO_INCREMENT (PK)
+ `content_id` bigint(20) NOT NULL COMMENT '評價內容ID' (IDX)
+ `ctrl_rowid` int(8) NOT NULL COMMENT '用戶帳號' (IDX)
+ `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+ `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+PRIMARY KEY (`id`) USING BTREE,
+ KEY `contentid_ctrlrowid` (`content_id`,`ctrl_rowid`) USING BTREE
+</code></pre>
+
+<h3>credit_user_setting 賣家評價主頁資訊</h3>
+<pre><code>
+ `ctrl_rowid` int(8) NOT NULL COMMENT '賣家ctrl_id' (PK)
+ `user_pic` varchar(100) NOT NULL COMMENT '賣家評價主頁圖'
+ `content` varchar(200) NOT NULL COMMENT '賣家評價主頁介紹'
+ `update_time` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP (IDX)
+PRIMARY KEY (`ctrl_rowid`),
+ KEY `update_time` (`update_time`)
+</code></pre>
+
+<h3>credit_user_data 評價數彙整資訊</h3>
+<pre><code>
+ `ctrl_rowid` int(8) NOT NULL COMMENT '會員 ctrl_rowid' (UK)
+ `total_credit` int(8) NOT NULL COMMENT '總評價' (IDX)
+ `buy_credit` int(8) NOT NULL COMMENT '買東西評價'
+ `sell_credit` int(8) NOT NULL COMMENT '賣東西評價'
+ `back_credit` int(11) NOT NULL DEFAULT '0' '不再更新回購'
+ `trade_users` int(11) NOT NULL COMMENT '會員交關人數'
+ `bad_feedback` int(5) NOT NULL '總負評'
+ `store_unget` int(5) DEFAULT NULL
+ `good_credit` int(8) unsigned DEFAULT NULL COMMENT '總好評'
+UNIQUE KEY `ctrl_rowid` (`ctrl_rowid`),
+ KEY `total_credit` (`total_credit`)
+</code></pre>
+
+<h3>credit_ask 邀請評價表</h3>
+<pre><code>
+ `serial` bigint(20) NOT NULL AUTO_INCREMENT COMMENT '流水號' (PK)
+ `receiver` int(8) NOT NULL COMMENT '接收者' (IDX)
+ `sender` int(8) NOT NULL COMMENT '邀請者' (IDX)
+ `order_no` bigint(14) NOT NULL (IDX)
+ `content` text NOT NULL
+ `back_mail` bigint(20) NOT NULL
+ `date_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP (IDX)
+ `flag` varchar(1) NOT NULL COMMENT '是否給評(Y:是;空:否)' (IDX)
+PRIMARY KEY (`serial`),
+ KEY `ctrl_rowid` (`receiver`,`order_no`),
+ KEY `c_ctrl_rowid` (`sender`,`order_no`),
+ KEY `order_no` (`order_no`),
+ KEY `receiver` (`receiver`,`date_time`,`flag`)
+</code></pre>
+
+<h3>credit_change 評價更正資料</h3>
+<pre><code>
+ `order_no` bigint(14) NOT NULL 訂單編號
+ `ctrl_rowid` int(11) NOT NULL  會員 ctrl_rowid
+ `point` int(11) NOT NULL
+ `point_mode` varchar(2) NOT NULL 's:給分(發評者)，g:得分(收評者) bs:.... bg:....'
+ `point_date` datetime NOT NULL
+PRIMARY KEY (`order_no`,`ctrl_rowid`)
+</code></pre>
+
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>9. 錯誤碼定義</h2>
+
+<table class="table">
+<tr><th>錯誤碼</th><th>名稱</th><th>說明</th></tr>
+<tr><td>0</td><td>INPUT_ERROR</td><td>輸入參數錯誤</td></tr>
+<tr><td>1</td><td>LOGIN_ERROR</td><td>身份不符（非買家/賣家）</td></tr>
+<tr><td>2</td><td>RUNTIME_ERROR</td><td>訂單錯誤/已評價/限制無法評價/圖片格式 / MIME / getimagesize 失敗</td></tr>
+<tr><td>4</td><td>OVER_ACCESS_LIMIT</td><td>流量 / 系統保護</td></tr>
+</table>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>10. 例外處理與 Log 行為</h2>
+
+<div class="mermaid">
+flowchart TD
+A["執行 API"] --> B{"是否發生例外？"}
+B -- "正常流程" --> C["成功回應"]
+B -- "發生例外" --> D["Rollback"]
+D --> E["寫入 Log"]
+E --> F["丟出 RtApiException"]
+F --> G["Fail JSON Response"]
+</div>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>11. Status API 行為</h2>
+
+<p>一次查詢多筆 order_no，結構如下：</p>
+
+<pre><code>
+[
+  {
+    "order_no": "12345678901234",
+    "id": 9981,
+    "s_point": 5,
+    "b_point": null,
+    "is_ichiban_order": false // true=>1  ( 0:一般訂單 1: 一番賞訂單 2: 競標訂單 (null: 代表一般訂單) )
+  }
+]
+</code></pre>
+
+<p>支援 order_no CSV：<code>?order_no=111,222,333</code></p>
+
+</div>
+
+<!-- ========================= -->
+<div class="section">
+<h2>12. Template API（分類模板）</h2>
+
+<h3>GET /template</h3>
+<p>依照 g_class 由第 3 層 → 2 層 → 1 層找 template</p>
+
+<h3>POST /template</h3>
+<p>從 Google Sheet 匯入三張 template 表（L1/L2/L3）</p>
+
+</div>
+
+<div class="section">
+<h2>13. tsapi API（<a href="https://docs.google.com/document/d/1z9YvMfQBZ4XLzF70nXnQy17XRL5E8zSZZrVgqFxUf8c/" target="_docurl">參考文件</a>）</h2>
+
+<h3>取得賣家評價 GET</h3>
+<p>
+  URL:<br>
+  http://tsapi.ruten.tw/api/feedback/v3/index.php/uid/207409/ratings?type=all<br>
+  RUTEN:<br>
+  {
+    "UserId": 207409,
+    "Positive": {
+        "Week": 1,
+        "Month": 3,
+        "SixMonths": 4,
+        "Total": 486
+    },
+    "Neutral": {
+        "Week": 0,
+        "Month": 0,
+        "SixMonths": 1,
+        "Total": 72
+    },
+    "Negative": {
+        "Week": 0,
+        "Month": 0,
+        "SixMonths": 0,
+        "Total": 45
+    }
+  }<br>
+  URL: type: all (全部)、sell (賣東西評價)、buy (買東西評價)、send (給他人評價)<br>
+  RUTEN: Week 周 Month 月 SixMonths 半年 內評價 ， Total 全部評價
+</p>
+
+<h3>取得賣場相關資訊 GET</h3>
+<p>
+  URL:<br>
+  http://tsapi.ruten.tw/api/feedback/v2/index.php/uid/207409/storeinfo<br>
+  RUTEN:<br>
+  {
+    "UserId": "207409",
+    "CreditRate": "4.5",
+    "ImResponseSpeed": null,
+    "CreditSum": 399
+  }<br>
+  RUTEN: CreditRate 好評率 ImpesponseSpeed 露露通回應率 CreditSum 評價的總則數
+</p>
+
+<h3>所有賣家的買賣好評總數 GET</h3>
+<p>
+  URL:<br>
+  http://tsapi.ruten.tw/api/feedback/v1/index.php/positive?time=202111080745-202111080845<br>
+  RUTEN:<br>
+  908713,4587 912748,1647 1347810,403 1625923,19142 1638013,8 1698060,526 1843963,420 2007560,82 2128017,286 2404691,746 2470305,1313 2573131,673 2679149,10790 2879098,1535<br>
+  URL: time 一小時內<br>
+  RUTEN: 格式為CTRL_ROWID,Positive(賣東西好評總數+買東西好評總數)
+</p>
+
+<h3>取得商品評價列表（搜尋結果頁） GET</h3>
+<p>
+  URL:<br>
+  https://rtapi.ruten.com.tw/api/feedback/v1/index.php/prod?id=21012289797604,21012289883587<br>
+  RUTEN:<br>
+  [{
+    "Id": "21012289797604",
+    "CreditPoint": "5.0",
+    "TotalStarCount": "1",
+    "CreditSum": 1046
+    },{
+    "Id": "21012289883587",
+    "CreditPoint": "5.0",
+    "TotalStarCount": "113",
+    "CreditSum": 18167
+  }]<br>
+  RUTEN: Id 商品編號 CreditPoint 商品評價 TotalStarCount 總商品評價數 CreditSum 賣場評價總數
+</p>
+
+<h3>取得商品評價（商品頁） GET</h3>
+<p>
+  URL:<br>
+  http://tsapi.ruten.tw/api/feedback/v1/index.php/prod/21012289797604<br>
+  RUTEN:<br>
+  {
+    "Id": "21012289797604",
+    "CreditPoint": "5.0",
+    "OneStarCount": "0",
+    "TwoStarCount": "0",
+    "ThreeStarCount": "0",
+    "FourStarCount": "0",
+    "FiveStarCount": "1",
+    "TotalStarCount": "1"
+  }<br>
+  RUTEN: CreditPoint 商品評價 OneStarCount~FiveStarCount 1星~5星評價 TotalStarCount 總商品評價數
+</p>
+</div>
+
+
+
+<div class="section">
+<h2>14. 技術文件</h2>
+<div id="swagger-ui"></div>
+</ul>
+</div>
+
+
+<!-- Swagger JS Bundle -->
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist/swagger-ui-bundle.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist/swagger-ui-standalone-preset.js"></script>
+
+<script>
+window.onload = function() {
+  const ui = SwaggerUIBundle({
+    url: "http://rapi.gitpage.ruten.tw/docs/docs/credit.yaml",   // ← 會從同層讀取 credit.yaml  http://rapi.gitpage.ruten.tw/docs/docs/credit.yaml
+    dom_id: "#swagger-ui",
+    deepLinking: true,
+    presets: [
+      SwaggerUIBundle.presets.apis,
+      SwaggerUIStandalonePreset
+    ],
+    layout: "BaseLayout",
+
+    // 可選：新增 Try It Out 自動啟用
+    tryItOutEnabled: true
+  });
+
+  window.ui = ui;
+};
+</script>
+
+
+</body>
+</html>
